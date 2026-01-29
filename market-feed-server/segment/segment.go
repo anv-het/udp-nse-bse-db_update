@@ -13,6 +13,7 @@ import (
 
 	"market-feed-server/config"
 	"market-feed-server/decoder"
+	"market-feed-server/indexmap"
 	"market-feed-server/models"
 )
 
@@ -278,10 +279,16 @@ func (s *Segment) processPacket(data []byte) {
 	var marketDataList []models.MarketData
 	var err error
 
-	// Check if this is a BSE segment (BSE_CM, BSE_FO, BSE_IX)
+	// Check if this is a BSE segment (BSE_CM, BSE_FO, BSE_INDEX)
 	if s.isBSESegment() {
 		// BSE packets are NOT compressed - decode directly
-		marketDataList, err = s.decoder.DecodeBSEPacket(data, len(data))
+		if s.config.Type == config.SegmentBSEINDEX {
+			// BSE INDEX uses message types 2011/2012
+			marketDataList, err = s.decoder.DecodeBSEIndexPacket(data, len(data))
+		} else {
+			// BSE CM/FO uses message types 2020/2021
+			marketDataList, err = s.decoder.DecodeBSEPacket(data, len(data))
+		}
 	} else {
 		// NSE packets may be LZO compressed
 		marketDataList, err = s.decoder.DecodePacket(data)
@@ -300,9 +307,18 @@ func (s *Segment) processPacket(data []byte) {
 	s.stats.IncrementMessageCount()
 
 	for _, md := range marketDataList {
-		// Update Token -> LTP map
-		ltp := float64(md.LastTradedPrice) / 100.0
-		s.tokenLTPs.Set(md.Token, ltp)
+		// For NSE INDEX, resolve token from index name
+		if s.config.Type == config.SegmentNSEINDEX && md.Token == 0 && md.IndexName != "" {
+			if token, ok := indexmap.GetMapper().GetTokenByName(md.IndexName); ok {
+				md.Token = token
+			}
+		}
+
+		// Update Token -> LTP map (skip if token is 0)
+		if md.Token > 0 {
+			ltp := float64(md.LastTradedPrice) / 100.0
+			s.tokenLTPs.Set(md.Token, ltp)
+		}
 
 		// Export to CSV if enabled and within market hours
 		if s.config.SaveCSV && s.appConfig.MarketTime.IsMarketOpen() {

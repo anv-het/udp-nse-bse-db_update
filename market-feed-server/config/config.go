@@ -178,14 +178,15 @@ func (m *MarketTimeConfig) TimeUntilMarketClose() time.Duration {
 
 // Config holds all application configuration
 type Config struct {
-	Segments         map[SegmentType]*SegmentConfig
-	Database         *DatabaseConfig
-	MarketTime       *MarketTimeConfig
-	DataSaveDuration time.Duration
-	CSVOutputDir     string
-	LogLevel         string
-	LogToFile        bool
-	LogFilePath      string
+	Segments           map[SegmentType]*SegmentConfig
+	Database           *DatabaseConfig
+	MarketTime         *MarketTimeConfig
+	DataSaveDuration   time.Duration
+	CSVOutputDir       string
+	NSEIndexMasterPath string // Path to NSE index master CSV for token mapping
+	LogLevel           string
+	LogToFile          bool
+	LogFilePath        string
 }
 
 // Load loads configuration from .env file
@@ -219,6 +220,9 @@ func Load(envPath string) (*Config, error) {
 
 	// Load CSV output directory
 	config.CSVOutputDir = getEnv("CSV_OUTPUT_DIR", "csv_output")
+
+	// Load NSE Index master file path
+	config.NSEIndexMasterPath = getEnv("NSE_INDEX_MASTER_PATH", "nse_cm_index_master.csv")
 
 	// Load logging configuration
 	config.LogLevel = getEnv("LOG_LEVEL", "info")

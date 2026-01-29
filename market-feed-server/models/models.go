@@ -36,6 +36,9 @@ type MarketData struct {
 	IndicativeClosePrice           uint32
 	MBPData                        [10]MBPInfo
 	Timestamp                      time.Time
+	// Index-specific fields
+	IndexName string  // Index name (for NSE/BSE INDEX segments)
+	MarketCap float64 // Market capitalization (for index data)
 }
 
 // MBPInfo represents Market By Price information for a single level

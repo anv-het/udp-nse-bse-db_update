@@ -3,6 +3,8 @@ package decoder
 
 import (
 	"encoding/binary"
+	"math"
+	"strings"
 
 	"market-feed-server/config"
 	"market-feed-server/models"
@@ -15,8 +17,22 @@ const (
 	BSEMaxRecords  = 50  // Maximum records per packet
 	BSEMsgTypeEQ   = 2020
 	BSEMsgTypeFO   = 2021
-	BSEMsgTypeIDX1 = 2011 // Index
-	BSEMsgTypeIDX2 = 2012 // Index
+	BSEMsgTypeIDX1 = 2011 // Index (Critical indices - 1 second frequency)
+	BSEMsgTypeIDX2 = 2012 // Index (Other indices - 8 second frequency)
+
+	// BSE Index record structure constants
+	BSEIndexRecordSize = 40 // 40 bytes per index record
+	BSEIndexOffsetCode = 0  // Index Code (uint32, Little-Endian)
+	BSEIndexOffsetHigh = 4  // High Value (int32, scaled by 100)
+	BSEIndexOffsetLow  = 8  // Low Value (int32, scaled by 100)
+	BSEIndexOffsetOpen = 12 // Open Value (int32, scaled by 100)
+	BSEIndexOffsetPrev = 16 // Previous Close (int32, scaled by 100)
+	BSEIndexOffsetLTP  = 20 // LTP - Index Value (int32, scaled by 100)
+	BSEIndexOffsetName = 24 // Index Name (12-byte string, space padded)
+
+	// NSE Index message constants
+	NSEMsgTypeIndex    = 7207 // BCAST_INDICES message
+	NSEIndexRecordSize = 72   // 71 bytes per protocol + 1 padding byte
 )
 
 // Decoder handles packet decoding for a specific segment
@@ -78,8 +94,21 @@ func (d *Decoder) DecodePacket(data []byte) ([]models.MarketData, error) {
 	// Read transaction code (message type)
 	messageCode := binary.BigEndian.Uint16(finalData[10:12])
 
-	// Only process message 7208 (Market By Price)
-	if messageCode != 7208 {
+	// Process based on message code and segment type
+	switch d.segmentType {
+	case config.SegmentNSEINDEX:
+		// For NSE INDEX, we need message 7207 (BCAST_INDICES)
+		if messageCode == NSEMsgTypeIndex {
+			return d.parseNSEIndexMessage7207(finalData)
+		}
+		return nil, nil
+	case config.SegmentNSECM, config.SegmentNSEFO:
+		// For NSE CM/FO, we need message 7208 (Market By Price)
+		if messageCode != 7208 {
+			return nil, nil
+		}
+	default:
+		// For other segments (BSE), handled separately
 		return nil, nil
 	}
 
@@ -426,4 +455,162 @@ func IsCompressed(data []byte) bool {
 	}
 	iCompLen := binary.BigEndian.Uint16(cPackData[0:2])
 	return iCompLen > 0
+}
+
+// =============================================================================
+// NSE INDEX MESSAGE 7207 (BCAST_INDICES) PARSER
+// =============================================================================
+
+// parseNSEIndexMessage7207 parses NSE INDEX Message 7207 (Broadcast Indices)
+// Protocol: BCAST_HEADER (40 bytes) + INDICES records (72 bytes each, max 6)
+func (d *Decoder) parseNSEIndexMessage7207(data []byte) ([]models.MarketData, error) {
+	if len(data) < 42 { // 40-byte header + at least 2 bytes for NoOfRecords
+		return nil, nil
+	}
+
+	// NoOfRecords is right after the 40-byte BCAST_HEADER
+	noOfRecords := binary.BigEndian.Uint16(data[40:42])
+	if noOfRecords == 0 || noOfRecords > 6 {
+		return nil, nil
+	}
+
+	results := make([]models.MarketData, 0, noOfRecords)
+	offset := 42
+
+	for i := 0; i < int(noOfRecords) && i < 6; i++ {
+		if offset+NSEIndexRecordSize > len(data) {
+			break
+		}
+
+		// Parse Index record per NSE Protocol Table 43.1
+		// Layout with +1 byte filler after IndexName:
+		//   IndexName:      21 bytes (offset+0 to offset+20)
+		//   Filler:          1 byte  (offset+21)
+		//   IndexValue:      4 bytes (offset+22 to offset+25) - Big Endian
+		//   etc.
+
+		// Extract IndexName (21 bytes)
+		indexNameBytes := data[offset : offset+21]
+		indexName := strings.TrimRight(string(indexNameBytes), "\x00 ")
+
+		// IndexValue (LTP): int32 Big-Endian at offset+22 (scaled by 100)
+		indexValue := int32(binary.BigEndian.Uint32(data[offset+22 : offset+26]))
+		ltp := float64(indexValue) / 100.0
+
+		// High: int32 Big-Endian at offset+26
+		highValue := int32(binary.BigEndian.Uint32(data[offset+26 : offset+30]))
+
+		// Low: int32 Big-Endian at offset+30
+		lowValue := int32(binary.BigEndian.Uint32(data[offset+30 : offset+34]))
+
+		// Open: int32 Big-Endian at offset+34
+		openValue := int32(binary.BigEndian.Uint32(data[offset+34 : offset+38]))
+
+		// Close: int32 Big-Endian at offset+38
+		closeValue := int32(binary.BigEndian.Uint32(data[offset+38 : offset+42]))
+
+		// MarketCapitalisation: 8-byte DOUBLE at offset+63 (Big-Endian IEEE 754)
+		marketCapBits := binary.BigEndian.Uint64(data[offset+63 : offset+71])
+		marketCap := math.Float64frombits(marketCapBits)
+
+		msg := models.MarketData{
+			Token:           0, // Will be resolved using index name mapping
+			IndexName:       indexName,
+			LastTradedPrice: uint32(indexValue), // Store raw value (paise)
+			HighPrice:       uint32(highValue),
+			LowPrice:        uint32(lowValue),
+			OpenPrice:       uint32(openValue),
+			ClosingPrice:    uint32(closeValue),
+			MarketCap:       marketCap,
+		}
+
+		// LTP already converted to rupees for direct storage
+		_ = ltp
+
+		results = append(results, msg)
+		offset += NSEIndexRecordSize
+	}
+
+	return results, nil
+}
+
+// =============================================================================
+// BSE INDEX MESSAGE 2011/2012 PARSER
+// =============================================================================
+
+// DecodeBSEIndexPacket decodes BSE Index packets (Message Types 2011/2012)
+// BSE Index packets are NOT compressed, 40 bytes per record
+func (d *Decoder) DecodeBSEIndexPacket(packet []byte, length int) ([]models.MarketData, error) {
+	if length < BSEHeaderSize {
+		return nil, nil
+	}
+
+	// Parse BSE header - Message type at offset 8-10 (Little-Endian)
+	messageType := binary.LittleEndian.Uint16(packet[8:10])
+
+	// Only process 2011 or 2012 (Index messages)
+	if messageType != BSEMsgTypeIDX1 && messageType != BSEMsgTypeIDX2 {
+		return nil, nil
+	}
+
+	// Calculate number of records
+	dataLen := length - BSEHeaderSize
+	numRecords := dataLen / BSEIndexRecordSize
+	if numRecords == 0 {
+		return nil, nil
+	}
+
+	results := make([]models.MarketData, 0, numRecords)
+	offset := BSEHeaderSize
+
+	for i := 0; i < numRecords; i++ {
+		if offset+BSEIndexRecordSize > length {
+			break
+		}
+
+		recordData := packet[offset : offset+BSEIndexRecordSize]
+
+		// Index Code: uint32 Little-Endian at offset 0
+		indexCode := binary.LittleEndian.Uint32(recordData[BSEIndexOffsetCode : BSEIndexOffsetCode+4])
+
+		// Skip empty records
+		if indexCode == 0 {
+			offset += BSEIndexRecordSize
+			continue
+		}
+
+		// LTP (Index Value): int32 Little-Endian at offset 20 (scaled by 100)
+		ltp := int32(binary.LittleEndian.Uint32(recordData[BSEIndexOffsetLTP : BSEIndexOffsetLTP+4]))
+
+		// High: int32 Little-Endian at offset 4
+		highValue := int32(binary.LittleEndian.Uint32(recordData[BSEIndexOffsetHigh : BSEIndexOffsetHigh+4]))
+
+		// Low: int32 Little-Endian at offset 8
+		lowValue := int32(binary.LittleEndian.Uint32(recordData[BSEIndexOffsetLow : BSEIndexOffsetLow+4]))
+
+		// Open: int32 Little-Endian at offset 12
+		openValue := int32(binary.LittleEndian.Uint32(recordData[BSEIndexOffsetOpen : BSEIndexOffsetOpen+4]))
+
+		// Previous Close: int32 Little-Endian at offset 16
+		prevClose := int32(binary.LittleEndian.Uint32(recordData[BSEIndexOffsetPrev : BSEIndexOffsetPrev+4]))
+
+		// Index Name: 12-byte string at offset 24
+		nameBytes := recordData[BSEIndexOffsetName : BSEIndexOffsetName+12]
+		indexName := strings.TrimRight(string(nameBytes), "\x00 ")
+
+		msg := models.MarketData{
+			Token:           indexCode,
+			IndexName:       indexName,
+			LastTradedPrice: uint32(ltp),
+			HighPrice:       uint32(highValue),
+			LowPrice:        uint32(lowValue),
+			OpenPrice:       uint32(openValue),
+			ClosingPrice:    uint32(prevClose),
+		}
+
+		results = append(results, msg)
+		offset += BSEIndexRecordSize
+	}
+
+	return results, nil
 }

@@ -31,6 +31,7 @@ import (
 
 	"market-feed-server/config"
 	"market-feed-server/database"
+	"market-feed-server/indexmap"
 	"market-feed-server/segment"
 )
 
@@ -52,6 +53,19 @@ func main() {
 	cfg, err := config.Load(".env")
 	if err != nil {
 		log.Fatalf("❌ Failed to load configuration: %v", err)
+	}
+
+	// Load NSE Index token mapping if NSE INDEX is enabled
+	if seg, ok := cfg.Segments[config.SegmentNSEINDEX]; ok && seg.Enabled {
+		indexMasterPath := cfg.NSEIndexMasterPath
+		if indexMasterPath == "" {
+			// Default path
+			indexMasterPath = "nse_cm_index_master.csv"
+		}
+		if err := indexmap.GetMapper().LoadFromCSV(indexMasterPath); err != nil {
+			log.Printf("⚠️ Failed to load NSE index master: %v", err)
+			log.Println("⚠️ NSE INDEX token resolution may not work correctly")
+		}
 	}
 
 	// Create application context
